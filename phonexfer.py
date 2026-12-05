@@ -14,12 +14,14 @@ phonexfer —— 手机 ↔ 电脑 局域网双向传文件（零依赖，只用
 """
 
 import argparse
+import collections
 import html
 import json
 import os
 import re
 import socket
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse, parse_qs
@@ -112,6 +114,9 @@ input[type=file]{display:none}
 .opts{display:flex;align-items:center;gap:10px;margin-top:16px;font-size:14px;color:#9a9a9a}
 select{background:#1c1c1c;color:#ececec;border:1px solid #3a3a3a;border-radius:9px;
        padding:8px 10px;font-size:14px}
+.awake{margin-left:auto;font-size:12px;color:#6b6b6b}
+.awake.on{color:#5dcaa5}
+.paused{border-left:3px solid #ef9f27;padding-left:10px}
 </style>
 </head>
 <body>
@@ -127,9 +132,10 @@ select{background:#1c1c1c;color:#ececec;border:1px solid #3a3a3a;border-radius:9
     <option value="15">15 MB/s</option>
     <option value="8">8 MB/s（最凉最稳）</option>
   </select>
+  <span class="awake" id="awake"></span>
 </div>
 <div id="list"></div>
-<div class="note" id="note" style="display:none">断点续传已开启：热点掉线或断网都不会白传，恢复后自动接着传，进度按已落盘字节算。</div>
+<div class="note" id="note" style="display:none">断点续传已开启：热点掉线或断网都不会白传，恢复后自动接着传，进度按已落盘字节算。<br>浏览器只在前台跑脚本：锁屏或切到别的 App 会让传输暂停，回到这个页面会自动接着传。想锁屏也一直传，就装电脑上的「手机互传」APK（电脑开「发送」模式共享 <b>android/dist</b> 就能在这儿下载）。</div>
 <div class="foot">保存到：__SAVEDIR__</div>
 <script>
 var CHUNK = 8 * 1024 * 1024;
@@ -137,8 +143,44 @@ var input = document.getElementById('f');
 var sub = document.getElementById('sub');
 var note = document.getElementById('note');
 var capSel = document.getElementById('cap');
+var awakeEl = document.getElementById('awake');
 var pending = [];
 var running = false;
+
+// ---- 屏幕常亮：息屏超时被中断的根因是页面被挂起，Wake Lock 能让屏幕不自动熄 ----
+var wake = null;
+function setAwake(text, on) {
+  awakeEl.textContent = text || '';
+  awakeEl.className = on ? 'awake on' : 'awake';
+}
+function keepAwake() {
+  if (!navigator.wakeLock || wake) return;
+  navigator.wakeLock.request('screen').then(function (lock) {
+    wake = lock;
+    setAwake('屏幕常亮已开', true);
+    lock.addEventListener('release', function () { wake = null; });
+  }).catch(function (err) {
+    setAwake('常亮被拒（' + (err && err.name || '未知') + '），尽量别锁屏', false);
+  });
+}
+if (navigator.wakeLock) {
+  keepAwake();
+  // 部分浏览器要求先有用户手势，选文件时再申请一次
+  document.addEventListener('click', keepAwake);
+} else {
+  setAwake('此浏览器不支持屏幕常亮，别手动锁屏', false);
+}
+
+document.addEventListener('visibilitychange', function () {
+  if (document.visibilityState === 'visible') {
+    keepAwake();
+    if (running) { sub.textContent = '正在传输…'; sub.className = 'sub'; }
+  } else if (running) {
+    // 浏览器在后台会冻结脚本，上传是暂停而不是断开；回来自动续
+    sub.textContent = '页面被切到后台，传输已暂停';
+    sub.className = 'sub paused';
+  }
+});
 
 input.addEventListener('change', function () { queue(Array.prototype.slice.call(input.files)); input.value = ''; });
 document.addEventListener('dragover', function (e) { e.preventDefault(); document.body.classList.add('drag'); });
@@ -150,12 +192,14 @@ document.addEventListener('drop', function (e) {
 
 function queue(files) {
   if (!files.length) return;
+  keepAwake();
   pending = pending.concat(files);
   note.style.display = 'block';
   if (!running) run();
 }
 function run() {
   running = true;
+  sub.className = 'sub';
   sub.textContent = '正在传输…';
   var step = function () {
     if (!pending.length) { running = false; sub.textContent = '全部完成'; return; }
@@ -435,6 +479,13 @@ def human(n):
     return "%d B" % n
 
 
+def fmt_dur(sec):
+    sec = max(0.0, float(sec))
+    if sec < 60:
+        return "%.1f 秒" % sec
+    return "%d 分 %02d 秒" % (sec // 60, sec % 60)
+
+
 def clean_name(raw):
     name = os.path.basename((raw or "").replace("\\", "/"))
     name = re.sub(r"[\x00-\x1f/]", "", name).strip()
@@ -452,6 +503,85 @@ def unique_path(directory, raw_name):
     return target
 
 
+RATE_WINDOW = 1.5      # 瞬时速率取最近 1.5 秒的滑动窗口
+METER_IDLE = 8.0       # 会话静默超过这个秒数，下次连接重开一份统计
+
+
+class TransferMeter:
+    """一次传输会话的速率统计（按文件聚合，不按分片）。
+
+    手机端是 8 MB 一片、每片一条独立 HTTP 连接，所以「按片计时」会得到两种
+    离谱读数：片内速率（本机回环能飙到 2 GB/s）和片间空档（建连、/resume、
+    /complete 全都不在分母里）。而完成事件以前用的是 os.replace 那几毫秒，
+    20 MB 的文件能算出 5587 MB/s。
+
+    这里改成按会话聚合：瞬时速率取最近 RATE_WINDOW 秒的滑动窗口，
+    平均速率 = 本次会话真正搬动的字节 / 会话墙钟时间。
+    """
+
+    __slots__ = ("lock", "t0", "t_last", "base", "done", "samples")
+
+    def __init__(self, offset=0):
+        now = time.time()
+        self.lock = threading.Lock()
+        self.t0 = now          # 会话起点（第一片开始）
+        self.t_last = now      # 最后一次收到字节
+        self.base = offset     # 会话开始前已落盘的字节（续传时的起点）
+        self.done = offset
+        self.samples = collections.deque([(now, offset)], maxlen=512)
+
+    def add(self, n):
+        now = time.time()
+        with self.lock:
+            self.done += n
+            self.t_last = now
+            self.samples.append((now, self.done))
+            # 只保留窗口内的样本，但至少留两个当基准
+            while len(self.samples) > 2 and now - self.samples[1][0] >= RATE_WINDOW:
+                self.samples.popleft()
+            return self.done
+
+    def rate(self):
+        """最近 RATE_WINDOW 秒的瞬时速率（字节/秒）。"""
+        with self.lock:
+            if len(self.samples) < 2:
+                return 0.0
+            now = time.time()
+            t0, b0 = self.samples[0]
+            span = now - t0
+            if span < 0.2:
+                return 0.0
+            return max(0.0, (self.done - b0) / span)
+
+    def elapsed(self):
+        with self.lock:
+            return max(self.t_last - self.t0, 1e-6)
+
+    def average(self):
+        with self.lock:
+            span = max(self.t_last - self.t0, 1e-6)
+            return max(0, self.done - self.base) / span
+
+
+_METERS = {}
+_METERS_LOCK = threading.Lock()
+
+
+def meter_for(uid, offset=0):
+    """取（或新建）这个上传 id 的速率表。静默太久就重开一份，避免平均速度被空档拖死。"""
+    now = time.time()
+    with _METERS_LOCK:
+        m = _METERS.get(uid)
+        if m is None or now - m.t_last > METER_IDLE:
+            m = _METERS[uid] = TransferMeter(offset)
+        return m
+
+
+def drop_meter(uid):
+    with _METERS_LOCK:
+        return _METERS.pop(uid, None)
+
+
 class Hub:
     """把服务端事件转发给前端（GUI 用）。CLI 下 hub 为 None，行为完全不变。"""
 
@@ -464,8 +594,8 @@ class Hub:
     def progress(self, name, done, total, rate):
         self.sink(("progress", name, done, total, rate))
 
-    def finished(self, name, nbytes, secs):
-        self.sink(("finished", name, nbytes, secs))
+    def finished(self, name, nbytes, secs, speed=None):
+        self.sink(("finished", name, nbytes, secs, speed))
 
     def failed(self, name, err):
         self.sink(("failed", name, err))
@@ -720,20 +850,20 @@ class RecvHandler(Base):
         if offset > 0 and self.hub is not None:
             self.hub.log("续传 %s 从 %s 继续" % (name, human(offset)))
 
+        meter = meter_for(uid, offset)
         written = 0
-        started = time.time()
-        tick = started
+        tick = time.time()
         try:
             with fh:
                 for data in self._body():
                     fh.write(data)
                     written += len(data)
+                    meter.add(len(data))
                     if self.hub is not None:
                         now = time.time()
                         if now - tick >= 0.15:
                             tick = now
-                            self.hub.progress(name, offset + written, total,
-                                              written / max(now - started, 1e-6))
+                            self.hub.progress(name, meter.done, total, meter.rate())
         except Exception as exc:  # noqa: BLE001
             self._json(500, {"ok": False, "error": str(exc)})
             if self.hub is not None:
@@ -743,8 +873,7 @@ class RecvHandler(Base):
         got = offset + written
         self._json(200, {"ok": True, "offset": got, "received": written})
         if self.hub is not None and written:
-            self.hub.progress(name, got, total,
-                              written / max(time.time() - started, 1e-6))
+            self.hub.progress(name, got, total, meter.rate())
 
     def _complete(self, uid, qs):
         if not uid:
@@ -775,8 +904,14 @@ class RecvHandler(Base):
                              "have": size, "want": expect})
             return
 
+        meter = drop_meter(uid)
+        if meter is not None:
+            secs, speed = meter.elapsed(), meter.average()
+        else:
+            # 没有速率表（例如服务重启后直接 /complete），退回按文件大小估不出速度
+            secs, speed = 0.0, 0.0
+
         target = unique_path(self.save_dir, name)
-        started = time.time()
         try:
             os.replace(part, target)
         except OSError as exc:
@@ -789,10 +924,11 @@ class RecvHandler(Base):
 
         fname = os.path.basename(target)
         self._json(200, {"ok": True, "saved": target, "bytes": size})
-        self.log_message("已保存 %s  (%.1f MB)", fname, size / 1048576.0)
+        self.log_message("已保存 %s  (%.1f MB%s)", fname, size / 1048576.0,
+                         "，%s，平均 %.1f MB/s" % (fmt_dur(secs), speed / 1048576.0) if speed else "")
         if self.hub is not None:
-            self.hub.progress(fname, size, size, 0.0)
-            self.hub.finished(fname, size, max(time.time() - started, 1e-6))
+            self.hub.progress(fname, size, size, speed)
+            self.hub.finished(fname, size, secs, speed)
 
     # ------------------------------------- 老式整文件直传（curl 等不带 id）
     def _receive_plain(self, qs):
@@ -1005,9 +1141,9 @@ class SendHandler(Base):
                          "attachment; filename=download; filename*=UTF-8''%s" % quote(fname))
         self.end_headers()
 
-        started = time.time()
-        tick = started
+        tick = time.time()
         sent = 0
+        meter = TransferMeter(0)
         if self.hub is not None:
             self.hub.progress(fname, 0, length, 0.0)
         try:
@@ -1021,12 +1157,12 @@ class SendHandler(Base):
                     self.wfile.write(data)
                     left -= len(data)
                     sent = length - left
+                    meter.add(len(data))
                     if self.hub is not None:
                         now = time.time()
                         if now - tick >= 0.15:
                             tick = now
-                            self.hub.progress(fname, sent, length,
-                                              sent / max(now - started, 1e-6))
+                            self.hub.progress(fname, sent, length, meter.rate())
         except (BrokenPipeError, ConnectionResetError):
             self.log_message("客户端中断：%s", fname)
             if self.hub is not None:
@@ -1037,12 +1173,13 @@ class SendHandler(Base):
             if self.hub is not None:
                 self.hub.failed(fname, "读取失败：%s" % exc)
             return
-        elapsed = max(time.time() - started, 1e-6)
+        elapsed = meter.elapsed()
+        speed = meter.average()
         mb = length / 1048576.0
-        self.log_message("已发送 %s  (%.1f MB, %.1f MB/s)", fname, mb, mb / elapsed)
+        self.log_message("已发送 %s  (%.1f MB, %.1f MB/s)", fname, mb, speed / 1048576.0)
         if self.hub is not None:
-            self.hub.progress(fname, length, length, mb / elapsed)
-            self.hub.finished(fname, length, elapsed)
+            self.hub.progress(fname, length, length, speed)
+            self.hub.finished(fname, length, elapsed, speed)
 
 
 # --------------------------------------------------------------------------
@@ -1059,6 +1196,61 @@ def bind_server(host, port, handler, tries=11):
         except OSError as exc:
             last = exc
     raise SystemExit("端口 %d-%d 都被占用：%s" % (port, port + tries - 1, last))
+
+
+DISCOVERY_PORT = 8099
+DISCOVERY_MAGIC = b"PHONEXFER?"
+
+
+def start_discovery(http_port, mode, hub=None):
+    """UDP 广播应答：手机 App 按一下「扫描」就能找到这台电脑，不用手输 IP。
+
+    手机热点分配的是随机网段（172.20.x.x / 192.168.43.x 之类），而且每次重连
+    都可能变，所以让电脑报自己的位置比让用户抄 IP 靠谱。
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    # 不用 SO_REUSEADDR：UDP 没有 TIME_WAIT，加它反而会让两个实例都能绑 8099、
+    # 报文随机落到其中一个，可能把手机引到已经过期的端口上。
+    try:
+        sock.bind(("", DISCOVERY_PORT))
+    except OSError as exc:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        if hub is not None:
+            hub.log("自动发现不可用（UDP %d 打不开：%s），手输地址仍然可以用"
+                    % (DISCOVERY_PORT, exc))
+        return None
+
+    payload = json.dumps({"app": "phonexfer", "mode": mode, "port": http_port,
+                          "host": socket.gethostname()}, ensure_ascii=False).encode("utf-8")
+
+    def loop():
+        while True:
+            try:
+                data, addr = sock.recvfrom(256)
+            except OSError:
+                return          # socket 被关掉（服务停止）
+            if data.strip().upper() != DISCOVERY_MAGIC:
+                continue
+            try:
+                sock.sendto(payload, addr)
+            except OSError:
+                pass
+
+    threading.Thread(target=loop, name="phonexfer-discovery", daemon=True).start()
+    return sock
+
+
+def stop_discovery(srv):
+    sock = getattr(srv, "_discovery", None)
+    if sock is not None:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        srv._discovery = None
 
 
 def create_server(mode, target, host, port=8000, hub=None, tries=11):
@@ -1086,6 +1278,7 @@ def create_server(mode, target, host, port=8000, hub=None, tries=11):
     srv, actual = bind_server(host, port, handler, tries)
     shown = detect_lan_ip() if host in ("0.0.0.0", "", None) else host
     handler.lan_url = "http://%s:%d/" % (shown, actual)
+    srv._discovery = start_discovery(actual, mode, hub)
     return srv, actual
 
 
@@ -1151,6 +1344,7 @@ def main():
     except KeyboardInterrupt:
         print("\n已停止。")
     finally:
+        stop_discovery(srv)
         srv.server_close()
 
 

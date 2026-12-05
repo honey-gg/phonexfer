@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -66,6 +67,7 @@ class App:
         self.url = ""
         self.q = queue.Queue()
         self.last_name = ""
+        self.last_tick = 0.0
         self.indet = False
         self.user_picked = False
 
@@ -333,6 +335,7 @@ class App:
 
         def down():
             try:
+                phonexfer.stop_discovery(srv)
                 srv.shutdown()
                 srv.server_close()
             except Exception:
@@ -344,6 +347,7 @@ class App:
         srv, self.server = self.server, None
         if srv is not None:
             try:
+                phonexfer.stop_discovery(srv)
                 srv.shutdown()
             except Exception:
                 pass
@@ -389,6 +393,11 @@ class App:
                 self._handle(self.q.get_nowait())
         except queue.Empty:
             pass
+        # 超过 2 秒没有进度事件就把速度清掉，别让「停了还在跑」的旧读数挂着
+        if self.rate_var.get() and time.time() - self.last_tick > 2.0:
+            self.rate_var.set("")
+            if self.status_var.get().endswith("…"):
+                pass
         self.root.after(120, self._pump)
 
     def _handle(self, ev):
@@ -396,7 +405,8 @@ class App:
         if kind == "log":
             self._log(ev[1])
         elif kind == "progress":
-            _, name, done, total, rate = ev
+            name, done, total, rate = ev[1], ev[2], ev[3], ev[4]
+            self.last_tick = time.time()
             if name != self.last_name:
                 self.last_name = name
                 self._log("开始：%s" % name)
@@ -413,18 +423,23 @@ class App:
                     self.bar.start(60)
                     self.indet = True
                 self.status_var.set("%s  %s" % (name, human(done)))
-            self.rate_var.set("%.1f MB/s" % rate if rate > 0 else "")
+            self.rate_var.set("%.1f MB/s" % (rate / 1048576.0) if rate > 0 else "")
         elif kind == "finished":
-            _, name, nbytes, secs = ev
+            name, nbytes, secs = ev[1], ev[2], ev[3]
+            speed = ev[4] if len(ev) > 4 and ev[4] else 0.0
             if self.indet:
                 self.bar.stop()
                 self.indet = False
             self.bar.configure(mode="determinate")
             self.bar["value"] = 100
-            speed = (nbytes / 1048576.0) / max(secs, 1e-6)
             self.status_var.set("完成：%s（%s）" % (name, human(nbytes)))
-            self.rate_var.set("%.1f MB/s" % speed)
-            self._log("完成 %s  %s  用时 %.1fs  平均 %.1f MB/s" % (name, human(nbytes), secs, speed))
+            self.rate_var.set("%.1f MB/s" % (speed / 1048576.0) if speed > 0 else "")
+            self.last_tick = time.time()
+            if speed > 0:
+                self._log("完成 %s  %s  用时 %.1fs  平均 %.1f MB/s"
+                          % (name, human(nbytes), secs, speed / 1048576.0))
+            else:
+                self._log("完成 %s  %s" % (name, human(nbytes)))
         elif kind == "failed":
             self.bar.stop()
             self.indet = False
