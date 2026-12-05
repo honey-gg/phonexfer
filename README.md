@@ -4,6 +4,11 @@
 
 日常场景：手机和 Mac 同一 WiFi 下，几十 G 的文件不想折腾 USB 线和第三方 App。
 
+## 下载
+
+Android 发送端 APK：[Releases · v1.0](https://github.com/honey-gg/phonexfer/releases/latest)
+（自签名，装的时候允许「未知来源」即可；电脑端见下面的用法）
+
 ## 用法
 
 ```bash
