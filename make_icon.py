@@ -1,59 +1,85 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""生成「手机互传」App 图标（Pillow 手绘，纯色块无渐变）
+"""生成「手机互传」图标 —— 肥鸟叼信（源图 assets/bird_source.png）
 
-4× 超采样绘制后 LANCZOS 缩回，保证边缘干净。
-输出 <outdir>/AppIcon.iconset/ 并调用 iconutil 打出 AppIcon.icns。
+一路源图，两处产出：
+  assets/icon_1024.png / AppIcon.iconset/ / AppIcon.icns   → macOS .app
+  android/res/mipmap-*/ic_launcher.png                     → Android APK
+
+做法：4× 超采样画圆角卡片，把源图裁掉多余白边、按白点归一化
+（原图底色是 #F6F6F8 左右的灰白，直接贴到纯白卡片上会留一道方框），
+再等比缩放居中贴上去，最后 LANCZOS 缩回目标尺寸。
+
+用法：
+    python3 make_icon.py             # 同时出 macOS 和 Android 图标
+    python3 make_icon.py --mac       # 只出 macOS
+    python3 make_icon.py --android   # 只出 Android
 """
 
 import os
 import subprocess
 import sys
 
+import numpy as np
 from PIL import Image, ImageDraw
 
-S = 4
-BASE = 1024
-W = BASE * S
+HERE = os.path.dirname(os.path.abspath(__file__))
+ASSETS = os.path.join(HERE, "assets")
+SOURCE = os.path.join(ASSETS, "bird_source.png")
+ANDROID_RES = os.path.join(HERE, "android", "res")
 
-BG = (30, 111, 184, 255)
-FG = (255, 255, 255, 255)
-
-
-def sc(v):
-    return int(round(v * S))
+S = 4  # 超采样倍数
 
 
-def draw_master():
-    img = Image.new("RGBA", (W, W), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
+# ---------------------------------------------------------------- 源图处理
 
-    d.rounded_rectangle([sc(56), sc(56), sc(968), sc(968)], radius=sc(212), fill=BG)
+def load_art():
+    """读源图，裁白边，把底色拉到纯白，返回 RGBA。"""
+    im = Image.open(SOURCE).convert("RGBA")
+    w, h = im.size
 
-    # 手机：左侧竖长方形
-    d.rounded_rectangle([sc(170), sc(292), sc(382), sc(748)], radius=sc(46),
-                        outline=FG, width=sc(26))
-    d.rounded_rectangle([sc(243), sc(702), sc(309), sc(716)], radius=sc(7), fill=FG)
+    # 四个角取样当底色（原图是带一点点渐变的灰白，取中位数更稳）
+    corners = [im.getpixel(p)[:3] for p in (
+        (0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1))]
+    bg = np.median(np.array(corners, dtype=np.float32), axis=0)
+    bg = np.maximum(bg, 1.0)
 
-    # 笔记本：屏幕 + 底座梯形
-    d.rounded_rectangle([sc(628), sc(316), sc(882), sc(622)], radius=sc(22),
-                        outline=FG, width=sc(26))
-    d.polygon([(sc(586), sc(622)), (sc(924), sc(622)),
-               (sc(888), sc(694)), (sc(622), sc(694))], fill=FG)
+    arr = np.asarray(im).astype(np.float32)
+    arr[..., :3] = np.clip(arr[..., :3] * (255.0 / bg), 0.0, 255.0)  # 白点归一化
+    flat = Image.fromarray(arr.round().astype(np.uint8), "RGBA")
 
-    def arrow(y, x0, x1, lw=24, head=42):
-        d.line([(sc(x0), sc(y)), (sc(x1), sc(y))], fill=FG, width=sc(lw))
-        tip = sc(x1) + (sc(head) if x1 > x0 else -sc(head))
-        d.polygon([(sc(x1), sc(y - head * 0.62)),
-                   (tip, sc(y)),
-                   (sc(x1), sc(y + head * 0.62))], fill=FG)
-        r = sc(lw) // 2  # Pillow 的 line 没有圆头端点，补一个圆
-        d.ellipse([sc(x0) - r, sc(y) - r, sc(x0) + r, sc(y) + r], fill=FG)
+    # 跟底色差得够多才算内容，避免把极浅的灰噪点当成边缘
+    diff = np.abs(arr[..., :3] - 255.0).max(axis=2)
+    ys, xs = np.where(diff > 12)
+    if len(xs) == 0:
+        return flat
+    pad = 6
+    box = (max(0, xs.min() - pad), max(0, ys.min() - pad),
+           min(w, xs.max() + 1 + pad), min(h, ys.max() + 1 + pad))
+    return flat.crop(box)
 
-    arrow(438, 412, 556)   # → 电脑
-    arrow(560, 596, 452)   # → 手机
-    return img.resize((BASE, BASE), Image.LANCZOS)
 
+def card(art, base, inset, radius, padding):
+    """画一块圆角卡片，把 art 等比缩放居中贴进去，返回 base×base RGBA。"""
+    cw = base - 2 * inset                      # 卡片边长
+    W = base * S
+    canvas = Image.new("RGBA", (W, W), (0, 0, 0, 0))
+    d = ImageDraw.Draw(canvas)
+    d.rounded_rectangle([inset * S, inset * S, W - inset * S, W - inset * S],
+                        radius=radius * S, fill=(255, 255, 255, 255))
+
+    inner = cw * (1 - 2 * padding)              # 留白后的可用边长
+    aw, ah = art.size
+    scale = min(inner / aw, inner / ah)
+    tw, th = max(1, round(aw * scale * S)), max(1, round(ah * scale * S))
+    piece = art.resize((tw, th), Image.LANCZOS)
+    x = (W - tw) // 2
+    y = (W - th) // 2
+    canvas.alpha_composite(piece, (x, y))
+    return canvas.resize((base, base), Image.LANCZOS)
+
+
+# ---------------------------------------------------------------- macOS
 
 ICONSET = [
     (16, "icon_16x16.png"), (32, "icon_16x16@2x.png"),
@@ -64,23 +90,51 @@ ICONSET = [
 ]
 
 
-def main():
-    outdir = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "assets")
-    os.makedirs(outdir, exist_ok=True)
+def build_mac(art):
+    master = card(art, 1024, inset=56, radius=212, padding=0.08)
+    master.save(os.path.join(ASSETS, "icon_1024.png"))
 
-    master = draw_master()
-    master.save(os.path.join(outdir, "icon_1024.png"))
-
-    iconset = os.path.join(outdir, "AppIcon.iconset")
+    iconset = os.path.join(ASSETS, "AppIcon.iconset")
     os.makedirs(iconset, exist_ok=True)
     for px, name in ICONSET:
         master.resize((px, px), Image.LANCZOS).save(os.path.join(iconset, name))
 
-    icns = os.path.join(outdir, "AppIcon.icns")
+    icns = os.path.join(ASSETS, "AppIcon.icns")
     subprocess.run(["iconutil", "-c", "icns", iconset, "-o", icns], check=True)
-    print("图标已生成：%s" % icns)
-    print("iconset 共 %d 个尺寸" % len(ICONSET))
+    print("macOS 图标：%s（iconset 共 %d 个尺寸）" % (icns, len(ICONSET)))
+
+
+# ---------------------------------------------------------------- Android
+
+# 各密度启动器图标的标准边长
+ANDROID_DENSITIES = [
+    ("mdpi", 48), ("hdpi", 72), ("xhdpi", 96),
+    ("xxhdpi", 144), ("xxxhdpi", 192),
+]
+
+
+def build_android(art):
+    master = card(art, 512, inset=18, radius=96, padding=0.09)
+    for name, px in ANDROID_DENSITIES:
+        out = os.path.join(ANDROID_RES, "mipmap-" + name)
+        os.makedirs(out, exist_ok=True)
+        master.resize((px, px), Image.LANCZOS).save(
+            os.path.join(out, "ic_launcher.png"))
+        print("Android 图标：mipmap-%-7s %d×%d" % (name, px, px))
+
+
+def main():
+    flags = set(sys.argv[1:])
+    do_mac = "--android" not in flags
+    do_android = "--mac" not in flags
+    if not os.path.exists(SOURCE):
+        raise SystemExit("缺源图：%s" % SOURCE)
+
+    art = load_art()
+    if do_mac:
+        build_mac(art)
+    if do_android:
+        build_android(art)
 
 
 if __name__ == "__main__":
